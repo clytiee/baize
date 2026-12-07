@@ -22,6 +22,8 @@ const DEFAULT_CONFIG = {
   maxLength: 500,
   historyMax: 1000,
   currentTag: "", // 当前标签：划词/摘录入库时自动打上，空表示不打标签
+  // 允许接进来的外部扩展 ID（如「南山」）。空数组 = 全部拒绝
+  externalAllow: [],
   // 来源标题替换规则：[{ prefix, from, to }]，按网址前缀匹配，命中后把来源名里的 from 替换成 to
   // 只影响展示/导出，不改记录本身，也不改链接地址
   titleRules: [],
@@ -256,9 +258,11 @@ function buildUrl(base) {
   return base.replace(/\/+$/, "") + "/chat/completions";
 }
 
-function buildBody(cfg, text, context) {
+function buildBody(cfg, text, context, opts = {}) {
   const messages = [];
-  if (cfg.systemPrompt) messages.push({ role: "system", content: cfg.systemPrompt });
+  // 外部扩展可以自带提示词（opts.prompt）；没带就退回设置里当前那份
+  const systemPrompt = typeof opts.prompt === "string" && opts.prompt.trim() ? opts.prompt : cfg.systemPrompt;
+  if (systemPrompt) messages.push({ role: "system", content: systemPrompt });
 
   let userContent = text;
   if (context && context.trim()) {
@@ -269,12 +273,14 @@ function buildBody(cfg, text, context) {
   }
   messages.push({ role: "user", content: userContent });
 
-  return {
+  const body = {
     model: cfg.model,
     messages,
     temperature: Number(cfg.temperature) || 0.3,
     stream: !!cfg.stream,
   };
+  if (opts.maxTokens) body.max_tokens = Math.floor(opts.maxTokens);
+  return body;
 }
 
 // 从非流式响应里提取纯文本
@@ -321,15 +327,122 @@ async function streamResponse(response, port) {
   port.postMessage({ type: "done" });
 }
 
-chrome.runtime.onConnect.addListener((port) => {
-  if (port.name !== "ai-explain") return;
+// ---------- 外部扩展接入（南山等） ----------
+// 只有设置里 externalAllow 列出的扩展 ID 才能调用；空数组 = 全部拒绝。
+// 外部请求与网页划词共用同一套 Key、模型与提示词通道，历史也落在同一个库里。
+const EXT_PROMPT_MAX = 8192; // 外部提示词长度上限，防止误塞巨型提示词烧额度
+const EXT_MAX_TOKENS = 1200; // 外部请求输出 token 上限
+const EXT_TIMEOUT_MS = 60000; // 外部请求超时（含流式读取）
+const EXT_TEXT_MAX = 200; // 外部选词长度上限
 
+function externalAllowed(cfg, senderId) {
+  const id = String(senderId || "").trim().toLowerCase();
+  if (!id) return false;
+  // 只认设置页这份列表；留空 = 一律拒绝。
+  // manifest 的 externally_connectable 只管消息能否送达，不参与这里的判断。
+  const list = Array.isArray(cfg.externalAllow) ? cfg.externalAllow : [];
+  return list.some((x) => String(x || "").trim().toLowerCase() === id);
+}
+
+// 从模型输出里抠出 JSON：优先取代码围栏，其次从第一个 { 起做括号配平
+function parseStructuredAnswer(raw) {
+  let s = String(raw || "").trim();
+  if (!s) return null;
+  const fence = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fence) s = fence[1].trim();
+  const start = s.indexOf("{");
+  if (start < 0) return null;
+  let depth = 0;
+  let inStr = false;
+  let escaped = false;
+  for (let i = start; i < s.length; i++) {
+    const c = s[i];
+    if (inStr) {
+      if (escaped) escaped = false;
+      else if (c === "\\") escaped = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') {
+      inStr = true;
+      continue;
+    }
+    if (c === "{") depth++;
+    else if (c === "}") {
+      depth--;
+      if (depth === 0) {
+        try {
+          const obj = JSON.parse(s.slice(start, i + 1));
+          return obj && typeof obj === "object" && !Array.isArray(obj) ? obj : null;
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+// 结构化对象拍平成一段纯文本，只用于历史搜索与旧版导出兜底
+function flattenStructured(v, out = []) {
+  if (!v || out.join("").length > 4000) return out;
+  if (typeof v === "string") {
+    const t = v.trim();
+    if (t) out.push(t);
+    return out;
+  }
+  if (typeof v === "number" || typeof v === "boolean") {
+    out.push(String(v));
+    return out;
+  }
+  if (Array.isArray(v)) {
+    for (const x of v) flattenStructured(x, out);
+    return out;
+  }
+  if (typeof v === "object") {
+    for (const [k, x] of Object.entries(v)) {
+      if (String(k).startsWith("_")) continue;
+      flattenStructured(x, out);
+    }
+  }
+  return out;
+}
+
+// 外部请求落库：同来源 + 同原文 + 10 秒内视为重复（点「重试」不会存两条）
+async function saveExternalHistory({ text, answer, structured, format, context, pageUrl, pageTitle }) {
+  const url = pageUrl ? String(pageUrl) : "";
+  const list = await getHistory();
+  const now = Date.now();
+  const dup = list.find(
+    (e) =>
+      e &&
+      String(e.pageUrl || "") === url &&
+      String(e.text || "").trim() === text &&
+      now - (Number(e.time) || 0) < 10000
+  );
+  if (dup) return { entry: dup, deduped: true };
+  const plain = structured ? flattenStructured(structured).join(" ").slice(0, 4000) : String(answer || "");
+  const entry = await saveHistory({ text, answer: plain, structured, format, context, pageUrl, pageTitle });
+  return { entry, deduped: false };
+}
+
+async function handleExplainPort(port, external, senderId) {
   port.onMessage.addListener(async (msg) => {
     if (!msg || msg.type !== "explain") return;
-    const { text, context } = msg;
+    const text = String(msg.text || "").trim();
+    const context = msg.context ? String(msg.context) : "";
+    if (!text) return;
 
     try {
       const cfg = await getConfig();
+      if (external && !externalAllowed(cfg, senderId)) {
+        port.postMessage({
+          type: "error",
+          code: "forbidden",
+          message: "该扩展不在「外部扩展接入」允许列表里，请到设置页添加它的扩展 ID。",
+        });
+        return;
+      }
       if (!cfg.apiKey) {
         port.postMessage({
           type: "error",
@@ -338,42 +451,127 @@ chrome.runtime.onConnect.addListener((port) => {
         });
         return;
       }
+      if (external) {
+        // 暂停开关只管本扩展自己的划词浮层；外部扩展（南山）调用时照常工作
+        if (text.length > EXT_TEXT_MAX) {
+          port.postMessage({ type: "error", code: "text_too_long", message: "选中文本超过 " + EXT_TEXT_MAX + " 字。" });
+          return;
+        }
+      }
 
-      const response = await fetch(buildUrl(cfg.apiBaseUrl), {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: "Bearer " + cfg.apiKey,
-        },
-        body: JSON.stringify(buildBody(cfg, text, context)),
-      });
+      const format =
+        external && msg.format && msg.format.id
+          ? { id: String(msg.format.id).slice(0, 64), v: Number(msg.format.v) || 1 }
+          : null;
+      const prompt = external && typeof msg.prompt === "string" ? msg.prompt.slice(0, EXT_PROMPT_MAX) : "";
+      const maxTokens = external
+        ? Math.min(Math.max(Number(msg.maxTokens) || EXT_MAX_TOKENS, 64), EXT_MAX_TOKENS)
+        : 0;
 
-      if (!response.ok) {
-        const errText = await response.text().catch(() => "");
+      const ctrl = external && typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), EXT_TIMEOUT_MS) : null;
+      let answer = "";
+      try {
+        const response = await fetch(buildUrl(cfg.apiBaseUrl), {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer " + cfg.apiKey,
+          },
+          body: JSON.stringify(buildBody(cfg, text, context, { prompt, maxTokens })),
+          signal: ctrl ? ctrl.signal : undefined,
+        });
+
+        if (!response.ok) {
+          const errText = await response.text().catch(() => "");
+          port.postMessage({
+            type: "error",
+            code: "http",
+            status: response.status,
+            message: "API 返回 " + response.status + (errText ? "：" + errText.slice(0, 500) : ""),
+          });
+          return;
+        }
+
+        // 边流边累积；done 由本函数统一在落库之后再发，免得多回一趟保存
+        const sink = {
+          postMessage(m) {
+            if (!m) return;
+            if (m.type === "chunk") {
+              answer += m.text;
+              port.postMessage(m);
+            } else if (m.type === "error") {
+              port.postMessage(m);
+            }
+          },
+        };
+
+        if (cfg.stream) {
+          await streamResponse(response, sink);
+        } else {
+          const data = await response.json();
+          answer = extractContent(data);
+          if (!external) port.postMessage({ type: "result", text: answer });
+        }
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+
+      // 外部请求：解析 + 落库 + 回执，一次走完
+      if (external && answer.trim()) {
+        const structured = format ? parseStructuredAnswer(answer) : null;
+        let saved = null;
+        let deduped = false;
+        if (cfg.autoSaveHistory !== false) {
+          const res = await saveExternalHistory({
+            text,
+            answer,
+            structured,
+            format,
+            context,
+            pageUrl: msg.pageUrl,
+            pageTitle: msg.pageTitle,
+          });
+          saved = res.entry;
+          deduped = res.deduped;
+        }
         port.postMessage({
-          type: "error",
-          code: "http",
-          status: response.status,
-          message: "API 返回 " + response.status + (errText ? "：" + errText.slice(0, 500) : ""),
+          type: "done",
+          saved: !!saved,
+          id: saved ? saved.id : "",
+          deduped,
+          parseError: !!format && !structured,
+          structured: structured || null,
         });
         return;
       }
 
-      if (cfg.stream) {
-        await streamResponse(response, port);
-      } else {
-        const data = await response.json();
-        const content = extractContent(data);
-        port.postMessage({ type: "result", text: content });
-      }
+      // 网页端非流式只发 result，保持原有行为
+      if (!external && !cfg.stream) return;
+      port.postMessage({ type: "done" });
     } catch (err) {
+      const aborted = !!(err && (err.name === "AbortError" || String(err).includes("aborted")));
       port.postMessage({
         type: "error",
-        code: "network",
-        message: "请求失败：" + String(err && err.message ? err.message : err),
+        code: aborted ? "timeout" : "network",
+        message: aborted
+          ? "请求超时（" + Math.round(EXT_TIMEOUT_MS / 1000) + " 秒）"
+          : "请求失败：" + String(err && err.message ? err.message : err),
       });
     }
   });
+}
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== "ai-explain") return;
+  handleExplainPort(port, false, "");
+});
+
+// 其他扩展（南山）连进来：端口协议与网页端完全一致
+chrome.runtime.onConnectExternal.addListener((port) => {
+  if (port.name !== "ai-explain") return;
+  const senderId = port.sender && port.sender.id ? port.sender.id : "";
+  handleExplainPort(port, true, senderId);
 });
 
 // ---------- 历史记录存储 ----------
@@ -394,7 +592,7 @@ async function getHistory() {
 
 // 追加一条释义记录（新的在最前），并做条数上限裁剪（超出覆盖最早）
 // extract=true 表示摘录记录：没有释义，允许 answer 为空
-async function saveHistory({ text, answer, context, pageUrl, pageTitle, extract, tags }) {
+async function saveHistory({ text, answer, context, pageUrl, pageTitle, extract, tags, structured, format }) {
   if (!text || !String(text).trim()) return null;
   const hasAnswer = !!answer && !!String(answer).trim();
   if (!hasAnswer && !extract) return null;
@@ -417,6 +615,9 @@ async function saveHistory({ text, answer, context, pageUrl, pageTitle, extract,
   };
   if (entryTags.length) entry.tags = entryTags;
   if (extract) entry.extract = true;
+  // 结构化释义（外部扩展指定 format 时）：answer 存拍平文本供搜索，structured 原样留着渲染
+  if (structured && typeof structured === "object") entry.structured = structured;
+  if (format && format.id) entry.format = { id: String(format.id), v: Number(format.v) || 1 };
   list.unshift(entry);
   const max = await getHistoryMax();
   if (list.length > max) list.length = max;
@@ -873,6 +1074,54 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     })().then((res) => sendResponse(res));
     return true;
   }
+});
+
+// 外部扩展的一次性消息（解析后保存、撤销、查状态等）。同样受 externalAllow 限制。
+chrome.runtime.onMessageExternal.addListener((msg, sender, sendResponse) => {
+  if (!msg || typeof msg.type !== "string") return;
+  const senderId = sender && sender.id ? sender.id : "";
+  (async () => {
+    const cfg = await getConfig();
+    if (!externalAllowed(cfg, senderId)) {
+      // 带上来源 ID：对方能直接把该填的值显示出来，不用用户自己去扩展页抄
+      sendResponse({ ok: false, error: "forbidden", senderId });
+      return;
+    }
+    switch (msg.type) {
+      case "ping": {
+        sendResponse({
+          ok: true,
+          paused: await getPaused(),
+          hasKey: !!cfg.apiKey,
+          autoSave: cfg.autoSaveHistory !== false,
+        });
+        return;
+      }
+      case "open-options":
+        chrome.runtime.openOptionsPage();
+        sendResponse({ ok: true });
+        return;
+      case "open-history":
+        chrome.tabs.create({ url: chrome.runtime.getURL("pages/history.html") });
+        sendResponse({ ok: true });
+        return;
+      case "history-save":
+        sendResponse({ ok: true, entry: await saveHistory(msg) });
+        return;
+      case "history-count": {
+        const [list, max] = await Promise.all([getHistory(), getHistoryMax()]);
+        sendResponse({ ok: true, count: list.length, max });
+        return;
+      }
+      case "history-delete":
+        await deleteHistory(msg.id);
+        sendResponse({ ok: true });
+        return;
+      default:
+        sendResponse({ ok: false, error: "unknown type" });
+    }
+  })().catch((err) => sendResponse({ ok: false, error: String((err && err.message) || err) }));
+  return true;
 });
 
 // 浏览器启动时先补一次同步（开了自动同步的话）

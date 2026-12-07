@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>划词AI释义 · 设置</title>
+  <title>元素图文 · 白泽 · 设置</title>
   <style>
     :root {
       --primary: #4f46e5;
@@ -196,7 +196,7 @@
   <nav class="sidenav" id="sideNav"></nav>
   <div class="wrap">
     <div class="topbar">
-      <h1><span class="dot"></span>划词AI释义 · 设置</h1>
+      <h1><span class="dot"></span>元素图文 · 白泽 · 设置</h1>
       <button class="ghost" id="openHistory">查看历史记录</button>
     </div>
     <p class="sub">选择网页文本后自动弹出浮层，调用你配置的大模型 API 对所选文本进行释义。</p>
@@ -247,7 +247,7 @@
       <h2>② 释义偏好</h2>
       <div class="switch-row">
         <div>
-          <div class="switch-label">暂停划词（点击工具栏图标亦可切换）</div>
+          <div class="switch-label">暂停划词（只停本扩展的划词浮层，不影响南山调用）</div>
           <div class="hint">暂停后选中文字不再弹出浮层，图标会变为带红斜杠。</div>
         </div>
         <label class="switch"><input type="checkbox" id="pausedSwitch" /><span class="slider"></span></label>
@@ -299,7 +299,14 @@
     </div>
 
     <div class="card">
-      <h2>③ 高亮划词</h2>
+      <h2>③ 外部扩展接入</h2>
+      <label>允许调用本扩展的扩展 ID（每行一个，留空表示一律拒绝）</label>
+      <textarea id="externalAllow" rows="3" placeholder="从 chrome://extensions 抄对方 ID（开发者模式可见），每行一个"></textarea>
+      <div class="hint">供「南山」这类扩展把划词释义接过来用：共用同一套 API Key 与提示词通道，结果也存进这里的历史。manifest 的 externally_connectable 只决定消息能否送达，放不放行看这份列表——填一次，之后新增对接扩展也不用再改 manifest、不用重载。只填你信任的扩展：对方可以用你的 Key 发起请求，输出上限 1200 token、单次 60 秒。</div>
+    </div>
+
+    <div class="card">
+      <h2>④ 高亮划词</h2>
       <div class="switch-row">
         <div>
           <div class="switch-label">高亮划词</div>
@@ -318,7 +325,7 @@
     </div>
 
     <div class="card">
-      <h2>④ 云端同步（WebDAV）</h2>
+      <h2>⑤ 云端同步（WebDAV）</h2>
       <div class="switch-row">
         <div>
           <div class="switch-label">启用云端同步</div>
@@ -356,7 +363,7 @@
     </div>
 
     <div class="card">
-      <h2>⑤ 设置同步（浏览器账号）</h2>
+      <h2>⑥ 设置同步（浏览器账号）</h2>
       <div class="switch-row">
         <div>
           <div class="switch-label">在本账号的其他电脑同步设置</div>
@@ -367,7 +374,7 @@
     </div>
 
     <div class="card">
-      <h2>⑥ 来源标题替换</h2>
+      <h2>⑦ 来源标题替换</h2>
       <div class="hint">按网址前缀匹配来源（例如 <code>https://www.zhihu.com/</code>），命中后把来源名称里的指定文本替换掉。只改显示与导出的文字，不改记录本身，也不改链接地址；「查找」留空表示整条标题替换成「替换为」。多条规则按顺序依次生效，保存设置后生效。</div>
       <div id="titleRules" class="title-rules"></div>
       <div class="btns">
