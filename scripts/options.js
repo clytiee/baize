@@ -281,6 +281,8 @@ function load() {  chrome.storage.local.get({ config: null, paused: false, highl
     const hlColor = currentConfig.highlightColor || HL_DEFAULT_COLOR;
     $("highlightColor").value = hlColor;
     markActiveSwatch(hlColor);
+    // 外部扩展白名单回填
+    $("externalAllow").value = (Array.isArray(currentConfig.externalAllow) ? currentConfig.externalAllow : []).join("\n");
 
     titleRules = Array.isArray(currentConfig.titleRules)
       ? currentConfig.titleRules.map((r) => ({
@@ -347,6 +349,11 @@ function readForm() {
       }))
       .filter((r) => r.prefix),
     highlightColor: $("highlightColor").value,
+    // 外部扩展白名单：每行一个 ID（也接受逗号/空格分隔）；只留形如 32 位 a-p 的合法 ID
+    externalAllow: String($("externalAllow").value || "")
+      .split(/[\s,，;；、]+/)
+      .map((s) => s.trim().toLowerCase())
+      .filter((s) => /^[a-p]{32}$/.test(s)),
     sync: {
       enabled: $("syncEnabled").checked,
       url: $("syncUrl").value.trim(),
